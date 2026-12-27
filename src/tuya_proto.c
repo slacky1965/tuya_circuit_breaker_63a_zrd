@@ -305,6 +305,7 @@ static void tuya_proto_txStep(void) {
                     /* Include the DP so a silent ES32 is attributable.
                      * tl_printf supports %c %d %s %o %x only (no %u). */
                     if (s->cmd == TUYA_CMD_DP_SET && s->len >= 10) {
+#if UART_PRINTF_MODE
                         static const char *const dpTypes[] = {
                             "raw", "bool", "value", "str", "enum", "bitmap",
                         };
@@ -314,6 +315,7 @@ static void tuya_proto_txStep(void) {
                                   s->cmd, s->buf[8],
                                   (type < sizeof(dpTypes) / sizeof(dpTypes[0]))
                                       ? dpTypes[type] : "?");
+#endif
                     } else {
                         APP_DEBUG(DEBUG_UART_EN,
                                   "tuya: timeout waiting resp for cmd 0x%02x\r\n", s->cmd);
