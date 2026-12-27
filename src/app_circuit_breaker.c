@@ -1,0 +1,318 @@
+#include "app_circuit_breaker.h"
+#include "app_time.h"
+#include "tuya_proto.h"
+#include "zcl_custom.h"
+#include "zcl_prepayment.h"
+
+app_ctx_t g_appCtx = {
+        .timerFactoryReset = NULL,
+};
+
+#ifdef ZCL_OTA
+extern ota_callBack_t app_otaCb;
+
+//running code firmware information
+ota_preamble_t app_otaInfo = {
+	.fileVer 			= FILE_VERSION,
+	.imageType 			= IMAGE_TYPE,
+	.manufacturerCode 	= MANUFACTURER_CODE_TELINK,
+};
+#endif
+
+//Must declare the application call back function which used by ZDO layer
+const zdo_appIndCb_t appCbLst = {
+    bdb_zdoStartDevCnf,//start device cnf cb
+    NULL,//reset cnf cb
+    NULL,//device announce indication cb
+    app_leaveIndHandler,//leave ind cb
+    app_leaveCnfHandler,//leave cnf cb
+    app_nwkUpdateIndicateHandler,//nwk update ind cb
+    NULL,//permit join ind cb
+    NULL,//nlme sync cnf cb
+    NULL,//tc join ind cb
+    NULL,//tc detects that the frame counter is near limit
+};
+
+
+/**
+ *  @brief Definition for bdb commissioning setting
+ */
+bdb_commissionSetting_t g_bdbCommissionSetting = {
+    .linkKey.tcLinkKey.keyType = SS_GLOBAL_LINK_KEY,
+    .linkKey.tcLinkKey.key = (uint8_t *)tcLinkKeyCentralDefault,             //can use unique link key stored in NV
+
+    .linkKey.distributeLinkKey.keyType = MASTER_KEY,
+    .linkKey.distributeLinkKey.key = (uint8_t *)linkKeyDistributedMaster,    //use linkKeyDistributedCertification before testing
+
+    .linkKey.touchLinkKey.keyType = MASTER_KEY,
+    .linkKey.touchLinkKey.key = (uint8_t *)touchLinkKeyMaster,               //use touchLinkKeyCertification before testing
+
+#if TOUCHLINK_SUPPORT
+    .touchlinkEnable = 1,                                               /* enable touch-link */
+#else
+    .touchlinkEnable = 0,                                               /* disable touch-link */
+#endif
+    .touchlinkChannel = DEFAULT_CHANNEL,                                /* touch-link default operation channel for target */
+    .touchlinkLqiThreshold = 0xA0,                                      /* threshold for touch-link scan req/resp command */
+};
+
+
+
+/*********************************************************************
+ * @fn      stack_init
+ *
+ * @brief   This function initialize the ZigBee stack and related profile. If HA/ZLL profile is
+ *          enabled in this application, related cluster should be registered here.
+ *
+ * @param   None
+ *
+ * @return  None
+ */
+void stack_init(void) {
+	/* Initialize ZB stack */
+	zb_init();
+
+	/* Register stack CB */
+    zb_zdoCbRegister((zdo_appIndCb_t *)&appCbLst);
+}
+
+/*********************************************************************
+ * @fn      user_app_init
+ *
+ * @brief   This function initialize the application(Endpoint) information for this node.
+ *
+ * @param   None
+ *
+ * @return  None
+ */
+void user_app_init(void) {
+	af_nodeDescManuCodeUpdate(MANUFACTURER_CODE_TELINK);
+
+    /* Initialize ZCL layer */
+	/* Register Incoming ZCL Foundation command/response messages */
+    zcl_init(app_zclProcessIncomingMsg);
+
+	/* Register endPoint */
+    af_endpointRegister(APP_ENDPOINT1, (af_simple_descriptor_t *)&app_ep1_simpleDesc, zcl_rx_handler, NULL);
+//    af_endpointRegister(APP_ENDPOINT2, (af_simple_descriptor_t *)&app_ep2_simpleDesc, zcl_rx_handler, NULL);
+
+	zcl_reportingTabInit();
+
+	start_message();
+	energy_restore();
+
+	/* Register ZCL specific cluster information */
+    zcl_register(APP_ENDPOINT1, APP_CB_CLUSTER_NUM1, (zcl_specClusterInfo_t *)g_appClusterList1);
+
+    #if ZCL_GP_SUPPORT
+	/* Initialize GP */
+	gp_init(APP_ENDPOINT1);
+#endif
+
+#if ZCL_OTA_SUPPORT
+	/* Initialize OTA */
+    ota_init(OTA_TYPE_CLIENT, (af_simple_descriptor_t *)&app_ep1_simpleDesc, &app_otaInfo, &app_otaCb);
+#endif
+
+    if (zb_getLocalShortAddr() >= 0xFFF8) {
+        // TODO: pairing indication (LED) when a board LED driver is added
+    }
+
+//    printf("zb_getLocalShortAddr: 0x%04x\r\n", zb_getLocalShortAddr());
+
+//    printf("FLASH_ADDR_OF_OTA_IMAGE: 0x%08x\r\n", FLASH_ADDR_OF_OTA_IMAGE);
+//    printf("BEGIN_USER_DATA: 0x%x\r\n", BEGIN_USER_DATA);
+//    printf("END_USER_DATA:   0x%x\r\n", END_USER_DATA);
+//    printf("USER_DATA_SIZE:  0x%x\r\n", USER_DATA_SIZE);
+}
+
+void app_task(void) {
+    tuya_proto_poll();
+
+    app_write_tryFlushPending();
+
+    if (BDB_STATE_GET() == BDB_STATE_IDLE) {
+        report_handler();
+    }
+}
+
+
+extern volatile u16 T_evtExcept[4];
+
+static void app_sysException(void) {
+
+#if UART_PRINTF_MODE
+    printf("app_sysException, line: %d, event: %d, reset\r\n", T_evtExcept[0], T_evtExcept[1]);
+#endif
+
+#if 1
+    SYSTEM_RESET();
+#else
+    led_on(LED_STATUS);
+    while(1);
+#endif
+}
+
+/*********************************************************************
+ * @fn      report_cfg
+ *
+ * @brief   Register one default reporting configuration and log the
+ *          status when the registration fails. Duplicate entries are
+ *          expected (already registered configuration) and stay silent.
+ *
+ * @param   ep      - endpoint
+ * @param   profile - profile id
+ * @param   cluster - cluster id
+ * @param   attr    - attribute id
+ * @param   min     - minimum reporting interval
+ * @param   max     - maximum reporting interval
+ * @param   change  - reportable change
+ *
+ * @return  None
+ */
+static void report_cfg(uint8_t ep, uint16_t profile, uint16_t cluster, uint16_t attr,
+                       uint16_t min, uint16_t max, uint8_t *change) {
+    status_t st = bdb_defaultReportingCfg(ep, profile, cluster, attr, min, max, change);
+    if (st != ZCL_STA_SUCCESS && st != ZCL_STA_DUPLICATE_EXISTS) {
+        printf("report cfg failed: cluster 0x%04x attr 0x%04x status 0x%02x\r\n",
+               cluster, attr, st);
+    }
+}
+
+/*********************************************************************
+ * @fn      user_init
+ *
+ * @brief   User level initialization code.
+ *
+ * @param   isRetention - if it is waking up with ram retention.
+ *
+ * @return  None
+ */
+void user_init(bool isRetention) {
+    (void)isRetention;
+
+    /* Initialize Stack */
+    stack_init();
+
+    /* Initialize user application */
+    user_app_init();
+
+    /* Register except handler for test */
+    sys_exceptHandlerRegister(app_sysException);
+
+
+    /* User's Task */
+#if ZBHCI_EN
+    zbhciInit();
+    ev_on_poll(EV_POLL_HCI, zbhciTask);
+#endif
+    ev_on_poll(EV_POLL_IDLE, app_task);
+
+    /* Local time counter: first sync 10 s after boot, then hourly. */
+    app_time_init();
+
+    /* UART bridge to the ES32 MCU. */
+    app_uart_init();
+    tuya_proto_init();
+
+    /* Read the pre-install code from NV */
+    if(bdb_preInstallCodeLoad(&g_appCtx.tcLinkKey.keyType, g_appCtx.tcLinkKey.key) == RET_OK){
+        g_bdbCommissionSetting.linkKey.tcLinkKey.keyType = g_appCtx.tcLinkKey.keyType;
+        g_bdbCommissionSetting.linkKey.tcLinkKey.key = g_appCtx.tcLinkKey.key;
+    }
+
+    /* Drop the reporting table restored from NV, otherwise the defaults
+     * below are refused as duplicates and the old thresholds stay active. */
+    zcl_reportingTabReset();
+
+    /* Set default reporting configuration */
+    uint8_t reportableChange = 0x01;
+
+    /* OnOff */
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_GEN_ON_OFF, ZCL_ATTRID_ONOFF,
+            0, 65000, (uint8_t *)&reportableChange);
+
+    /* Energy */
+    uint64_t reportableChange_u64 = 0x1;       /* change = 1 -> 0.01 kWh granularity */
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_SE_METERING,
+            ZCL_ATTRID_CURRENT_SUMMATION_DELIVERD, 10, 65000, (uint8_t *)&reportableChange_u64);
+
+    /* Voltage */
+    uint16_t reportableChange_u16 = 1;         /* change = 1 -> 0.1 V granularity */
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_MS_ELECTRICAL_MEASUREMENT,
+            ZCL_ATTRID_RMS_VOLTAGE, 10, 65000, (uint8_t *)&reportableChange_u16);
+
+    /* Current */
+    reportableChange_u16 = 5;
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_MS_ELECTRICAL_MEASUREMENT,
+            ZCL_ATTRID_RMS_CURRENT, 10, 65000, (uint8_t *)&reportableChange_u16);
+
+    /* Power */
+    int16_t reportableChange_s16 = 1;          /* change = 1 -> 1 W granularity */
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_MS_ELECTRICAL_MEASUREMENT,
+            ZCL_ATTRID_ACTIVE_POWER, 10, 65000, (uint8_t *)&reportableChange_s16);
+
+    /* Freq */
+    reportableChange_u16 = 1;                  /* change = 1 -> 0.01 Hz granularity */
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_MS_ELECTRICAL_MEASUREMENT,
+            ZCL_ATTRID_AC_FREQUENCY, 10, 65000, (uint8_t *)&reportableChange_u16);
+
+    /* Power factor */
+    int8_t reportableChange_s8 = 1;
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_MS_ELECTRICAL_MEASUREMENT,
+            ZCL_ATTRID_POWER_FACTOR, 0, 65000, (uint8_t *)&reportableChange_s8);
+
+    /* Device temperature */
+    int16_t reportableChange_temp = 1;
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_GEN_DEVICE_TEMP_CONFIG,
+            ZCL_ATTRID_DEV_TEMP_CURR_TEMP, 10, 65000, (uint8_t *)&reportableChange_temp);
+
+    /* Power-on behavior */
+    uint8_t reportableChange_startUp = 1;
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_GEN_ON_OFF,
+            ZCL_ATTRID_START_UP_ONOFF, 0, 65000, (uint8_t *)&reportableChange_startUp);
+
+    /* Prepayment balance */
+    int32_t reportableChange_s32 = 1;
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_SE_PREPAYMENT,
+            ZCL_ATTRID_CREDIT_REMAINING, 10, 65000, (uint8_t *)&reportableChange_s32);
+
+    /* Manufacturer-specific cluster 0xFC65 */
+    uint8_t reportableChange_u8_c = 1;
+    uint16_t reportableChange_u16_c = 1;
+    uint32_t reportableChange_u32_c = 1;
+    uint16_t customU16Attrs[] = {
+        ZCL_ATTRID_CUSTOM_OVERCURRENT_THRESHOLD, ZCL_ATTRID_CUSTOM_OVERCURRENT_DELAY,
+        ZCL_ATTRID_CUSTOM_OVERVOLTAGE_DELAY, ZCL_ATTRID_CUSTOM_UNDERVOLTAGE_DELAY,
+        ZCL_ATTRID_CUSTOM_OVERVOLTAGE_RECOVERY_TIME,
+    };
+    uint8_t customU8Attrs[] = {
+        ZCL_ATTRID_CUSTOM_TEMP_MODE, ZCL_ATTRID_CUSTOM_OVERCURRENT_MODE,
+        ZCL_ATTRID_CUSTOM_OVERVOLTAGE_MODE, ZCL_ATTRID_CUSTOM_UNDERVOLTAGE_MODE,
+        ZCL_ATTRID_CUSTOM_BALANCE_MODE, ZCL_ATTRID_CUSTOM_OVERCURRENT_DELAY_MODE,
+        ZCL_ATTRID_CUSTOM_OVERVOLTAGE_DELAY_MODE, ZCL_ATTRID_CUSTOM_UNDERVOLTAGE_DELAY_MODE,
+        ZCL_ATTRID_CUSTOM_LCD_ENABLED,
+    };
+    uint8_t i;
+
+    for (i = 0; i < sizeof(customU16Attrs) / sizeof(customU16Attrs[0]); i++) {
+        report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_CUSTOM,
+                customU16Attrs[i], 0, 65000, (uint8_t *)&reportableChange_u16_c);
+    }
+    for (i = 0; i < sizeof(customU8Attrs) / sizeof(customU8Attrs[0]); i++) {
+        report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_CUSTOM,
+                customU8Attrs[i], 0, 65000, (uint8_t *)&reportableChange_u8_c);
+    }
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_CUSTOM,
+            ZCL_ATTRID_CUSTOM_POWER_ON_DELAY, 0, 65000, (uint8_t *)&reportableChange_u32_c);
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_CUSTOM,
+            ZCL_ATTRID_CUSTOM_FAULT_BITMAP, 0, 65000, (uint8_t *)&reportableChange_u32_c);
+    report_cfg(APP_ENDPOINT1, HA_PROFILE_ID, ZCL_CLUSTER_CUSTOM,
+            ZCL_ATTRID_CUSTOM_FAULT_BITMAP2, 0, 65000, (uint8_t *)&reportableChange_u16_c);
+
+    /* Initialize BDB */
+    bdb_init((af_simple_descriptor_t *)&app_ep1_simpleDesc, &g_bdbCommissionSetting, &g_zbBdbCb, 1);
+
+    rf_setTxPower(MY_RF_POWER_INDEX);
+}
+
